@@ -43,6 +43,44 @@ failed printing to stderr: Broken pipe (os error 32)
 **阈值是零**：只要读端先退出、而 moon 还有待写输出，就必现 —— 与输出体量无关。
 13KB 的诊断输出照样能踩（`moon explain --diagnostic` 全文就 182 行）。
 
+### 时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 调用方<br/>head / 脚本
+    participant M as moon<br/>Rust CLI
+    participant S as Rust std<br/>println! / eprintln!
+    participant K as 内核管道
+
+    U->>M: moon check 2>&1 | head -n 1
+    M->>S: 输出诊断（render.rs 里的 eprintln!）
+    S->>K: write(2, ...)
+    K-->>U: 第 1 行
+    U->>K: 读够 1 行，close() 读端
+    Note over U,K: 此后每一次 write 都会失败
+
+    M->>S: 继续输出下一条诊断
+    S->>K: write(2, ...)
+    K-->>S: EPIPE (os error 32)
+    Note over S: Rust std 在 unix 上把 SIGPIPE 设成 SIG_IGN<br/>进程不会当场被信号杀掉，只拿到一个错误码
+
+    S->>S: print_to() 把写失败当致命错误 → panic!
+    S->>M: 开始 unwind
+    Note over M: panic hook 打印崩溃提示<br/>crates/moon/src/panic.rs:42
+    M->>K: eprintln!("moon 崩溃了…")
+    K-->>M: 还是 EPIPE
+    Note over M: panic while panicking → abort()
+    M-->>U: SIGABRT → exit 134 + core dump
+
+    alt 换成只把 stdout 接给 head（stderr 仍可写）
+        M-->>U: 崩溃提示写得出去，正常退出 101，不留 core
+    end
+```
+
+图里两个关键点在源码里各对应一行：**SIGPIPE 是 `SIG_IGN`** 决定了「不炸在旁边」而是「返回 EPIPE」；
+**panic hook 自己也要写 stderr** 决定了第二次失败会把 panic 升级成 abort，也就是 101 和 134 的分界。
+
 ### 源码定位
 
 | 位置 | 作用 |
@@ -117,7 +155,7 @@ moon check --target native 2>&1 | head -1
 | `cases.mbtx` | 422 | **与 bug 无关** —— 可执行规格，负责断言 |
 | `Makefile` | 58 | **与 bug 无关** —— 调用规格的入口 |
 | `.github/workflows/repro.yml` | 60 | **与 bug 无关** —— CI |
-| `README.md` | 231 | **与 bug 无关** —— 本文档 |
+| `README.md` | 269 | **与 bug 无关** —— 本文档 |
 
 **把后四行删掉，bug 照样复现**：只要那三个文件 + `moon check | head -1`。
 规格存在的意义是「自动断言、上游修好后能报警」，不是「复现」。
