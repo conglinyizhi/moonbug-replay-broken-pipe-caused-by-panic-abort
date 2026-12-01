@@ -1,13 +1,14 @@
-///|
+---
 import {
-  "moonbitlang/async@0.21.3",
-  "moonbitlang/async@0.21.3/process",
-  "moonbitlang/async@0.21.3/fs",
+  "moonbitlang/async@0.22.11",
+  "moonbitlang/async@0.22.11/process",
+  "moonbitlang/async@0.22.11/fs",
   "moonbitlang/core/env",
 }
+---
 
 ///|
-/// moon 在 stderr 断管时 abort —— 用例集（原生管道，不用 shell 的 `|`）
+/// moon 在断管时 abort —— 用例集（原生管道，不用 shell 的 `|`）
 ///
 ///   moon run cases.mbtx                 跑 bug lane + workaround lane（= verify）
 ///   moon run cases.mbtx -- bug          命中问题 lane
@@ -18,8 +19,12 @@ import {
 ///
 /// 复现机制：给子进程的 stdout/stderr 接一根管道，自己读几行，
 /// 然后把**读端关掉**（等价于 `| head -n N` 提前退出）。
-/// moon 下一次写 stderr 就拿到 EPIPE，Rust 的 eprintln! panic，
-/// 而二进制以 panic=abort 构建，于是 abort() -> SIGABRT -> exit 134。
+/// moon 下一次写就拿到 EPIPE；Rust std 把 SIGPIPE 设成 SIG_IGN，所以不会当场被杀，
+/// 而是 println!/eprintln! 直接 panic；panic hook 里还要再写一次 stderr，
+/// 两路都断时那次写也失败 -> 二次 panic -> abort() -> SIGABRT -> exit 134。
+///
+/// 只断一路时能看到另一种结果：stdout 断、stderr 好好的 → panic 消息写得出去，
+/// 按 Rust 常规退 101，不产生 core。这两条对照就是「不是 panic=abort」的证明。
 ///
 /// 环境变量：MOON（moon 可执行文件，默认 $HOME/.moon/bin/moon）
 
@@ -28,15 +33,18 @@ extern "c" fn c_exit(code : Int) = "exit"
 
 ///|
 enum Mode {
-  ReadThenClose(Int) // 读 N 行后关掉读端
-  DrainAfter(Int) // 读 N 行后继续抽干
-  DrainAll // 直接抽干
-  Redirect // stderr 写文件
+  BothClose(Int) // stdout+stderr 同一管道，读 N 行后关读端
+  BothDrainAfter(Int) // 读 N 行后继续抽干
+  BothDrainAll // 直接抽干
+  StderrToFile // stderr 写文件
+  StdoutClose(Int) // 只断 stdout，stderr 落文件
+  StderrClose(Int) // 只断 stderr，stdout 丢弃
 }
 
 ///|
 struct Case {
   name : String
+  cmd : Array[String]
   mode : Mode
   expect : Int
   desc : String
@@ -51,12 +59,57 @@ struct Ctx {
 
 ///|
 fn all_cases() -> Array[Case] {
+  let check_cmd = ["check", "--target", "native"]
   [
-    { name: "head-1", mode: ReadThenClose(1), expect: 134, desc: "读 1 行后关读端（= | head -n 1）" },
-    { name: "head-3", mode: ReadThenClose(3), expect: 134, desc: "读 3 行后关读端（= | head -n 3）" },
-    { name: "drain-all", mode: DrainAll, expect: 0, desc: "读干（= | cat / | tail -n 5）" },
-    { name: "head-drain", mode: DrainAfter(3), expect: 0, desc: "读 3 行后继续抽干（推荐写法）" },
-    { name: "redirect", mode: Redirect, expect: 0, desc: "stderr 写文件（= > LOG 2>&1）" },
+    {
+      name: "head-1",
+      cmd: check_cmd,
+      mode: BothClose(1),
+      expect: 134,
+      desc: "两路合流读 1 行后关读端（= 2>&1 | head -n 1）",
+    },
+    {
+      name: "head-3",
+      cmd: check_cmd,
+      mode: BothClose(3),
+      expect: 134,
+      desc: "两路合流读 3 行后关读端（= 2>&1 | head -n 3）",
+    },
+    {
+      name: "stderr-only",
+      cmd: check_cmd,
+      mode: StderrClose(3),
+      expect: 134,
+      desc: "只断 stderr（stdout 丢弃），panic hook 二次写失败 → abort",
+    },
+    {
+      name: "stdout-only",
+      cmd: ["explain", "--diagnostic"],
+      mode: StdoutClose(3),
+      expect: 101,
+      desc: "只断 stdout（stderr 落文件），panic 消息写得出去 → 退 101、无 core",
+    },
+    {
+      name: "drain-all",
+      cmd: check_cmd,
+      mode: BothDrainAll,
+      expect: 0,
+      desc: "读干（= 2>&1 | cat / | tail -n 5）",
+    },
+    {
+      name: "head-drain",
+      cmd: check_cmd,
+      mode: BothDrainAfter(3),
+      expect: 0,
+      desc: "读 3 行后继续抽干（推荐写法）",
+    },
+    {
+      name: "redirect",
+      cmd: check_cmd,
+      mode: StderrToFile,
+      expect: 0,
+      desc: "stderr 写文件（= > LOG 2>&1）",
+    },
   ]
 }
 
@@ -90,70 +143,33 @@ fn norm_exit(code : Int) -> Int {
 /// 访问权限等情况下会安静地什么都不输出，反而不如数文件稳。
 async fn count_moon_cores() -> Int {
   let dir = "/var/lib/systemd/coredump"
-  if !@fs.exists(dir) { return -1 }
+  if !@fs.exists(dir) {
+    return -1
+  }
   let names = @fs.readdir(dir) catch {
     _ => return -1
   }
   let mut n = 0
   for name in names {
-    if name.contains(".moon.") { n = n + 1 }
+    if name.contains(".moon.") {
+      n = n + 1
+    }
   }
   n
 }
 
 ///|
-/// 起一次 moon check，按 mode 决定怎么处理输出管道；返回 (退出码, 证据字符串)
-async fn run_case(c : Case, ctx : Ctx) -> (Int, String) {
-  match c.mode {
-    Redirect => {
-      let logpath = ctx.tmpdir + "/moon-stderr.log"
-      @async.with_task_group(async fn(group) {
-        let out = @process.redirect_to_file(logpath)
-        let p = @process.spawn(
-          group, ctx.moon, ["check", "--target", "native"],
-          extra_env=ctx.extra, inherit_env=false, stderr=out,
-        )
-        (norm_exit(p.wait()), "stderr 落盘 \{logpath}")
-      })
-    }
-    DrainAll =>
-      @async.with_task_group(async fn(group) {
-        (norm_exit(spawn_and_drain(group, ctx, 0)), "读干")
-      })
-    ReadThenClose(n) =>
-      @async.with_task_group(async fn(group) {
-        let (code, first) = spawn_and_read(group, ctx, n, true)
-        (code, "首行 \{first}")
-      })
-    DrainAfter(n) =>
-      @async.with_task_group(async fn(group) {
-        let (code, first) = spawn_and_read(group, ctx, n, false)
-        (code, "首行 \{first}，之后抽干")
-      })
-  }
-}
-
-///|
-/// 起 moon check，把 stdout/stderr 都接到一根管道的写端。
-/// 读 lines 行之后：close_early 为真就关掉读端，否则把剩下的抽干。
-async fn[G] spawn_and_read(
-  group : @async.TaskGroup[G],
-  ctx : Ctx,
+/// 读 lines 行；close_early 为真就关读端，否则把剩下的抽干。返回读到的首行。
+async fn consume(
+  reader : @process.ReadFromProcess,
   lines : Int,
   close_early : Bool,
-) -> (Int, String) {
-  let (reader, writer) = @process.read_from_process()
-  let p = @process.spawn(
-    group, ctx.moon, ["check", "--target", "native"],
-    extra_env=ctx.extra, inherit_env=false, stdout=writer, stderr=writer,
-  )
+) -> String {
   let mut first = ""
   let mut i = 0
   while i < lines {
     match reader.read_until("\n") {
-      Some(line) => {
-        if i == 0 { first = line }
-      }
+      Some(line) => if i == 0 { first = line }
       None => i = lines
     }
     i = i + 1
@@ -163,48 +179,172 @@ async fn[G] spawn_and_read(
   } else {
     let _ = reader.read_all()
   }
-  (norm_exit(p.wait()), first)
+  first
 }
 
 ///|
-async fn[G] spawn_and_drain(group : @async.TaskGroup[G], ctx : Ctx, _lines : Int) -> Int {
-  let (reader, writer) = @process.read_from_process()
-  let p = @process.spawn(
-    group, ctx.moon, ["check", "--target", "native"],
-    extra_env=ctx.extra, inherit_env=false, stdout=writer, stderr=writer,
-  )
-  let _ = reader.read_all()
-  norm_exit(p.wait())
+/// 起一次 moon，按 mode 决定怎么接输出；返回 (退出码, 证据字符串)
+async fn run_case(c : Case, ctx : Ctx) -> (Int, String) {
+  match c.mode {
+    StderrToFile => {
+      let logpath = ctx.tmpdir + "/moon-stderr.log"
+      @async.with_task_group(async fn(group) {
+        let out = @process.redirect_to_file(logpath)
+        let p = @process.spawn(
+          group,
+          ctx.moon,
+          c.cmd,
+          extra_env=ctx.extra,
+          inherit_env=false,
+          stderr=out,
+        )
+        (norm_exit(p.wait()), "stderr 落盘 \{logpath}")
+      })
+    }
+    BothDrainAll =>
+      @async.with_task_group(async fn(group) {
+        let (reader, writer) = @process.read_from_process()
+        let p = @process.spawn(
+          group,
+          ctx.moon,
+          c.cmd,
+          extra_env=ctx.extra,
+          inherit_env=false,
+          stdout=writer,
+          stderr=writer,
+        )
+        let _ = reader.read_all()
+        (norm_exit(p.wait()), "读干")
+      })
+    BothClose(n) =>
+      @async.with_task_group(async fn(group) {
+        let (reader, writer) = @process.read_from_process()
+        let p = @process.spawn(
+          group,
+          ctx.moon,
+          c.cmd,
+          extra_env=ctx.extra,
+          inherit_env=false,
+          stdout=writer,
+          stderr=writer,
+        )
+        let first = consume(reader, n, true)
+        (norm_exit(p.wait()), "首行 \{first}")
+      })
+    BothDrainAfter(n) =>
+      @async.with_task_group(async fn(group) {
+        let (reader, writer) = @process.read_from_process()
+        let p = @process.spawn(
+          group,
+          ctx.moon,
+          c.cmd,
+          extra_env=ctx.extra,
+          inherit_env=false,
+          stdout=writer,
+          stderr=writer,
+        )
+        let first = consume(reader, n, false)
+        (norm_exit(p.wait()), "首行 \{first}，之后抽干")
+      })
+    StdoutClose(n) => {
+      let logpath = ctx.tmpdir + "/moon-stderr-stdout-only.log"
+      @async.with_task_group(async fn(group) {
+        let errfile = @process.redirect_to_file(logpath)
+        let (reader, writer) = @process.read_from_process()
+        let p = @process.spawn(
+          group,
+          ctx.moon,
+          c.cmd,
+          extra_env=ctx.extra,
+          inherit_env=false,
+          stdout=writer,
+          stderr=errfile,
+        )
+        let first = consume(reader, n, true)
+        (norm_exit(p.wait()), "首行 \{first}；stderr 落 \{logpath}")
+      })
+    }
+    StderrClose(n) => {
+      let logpath = ctx.tmpdir + "/moon-stdout-stderr-only.log"
+      @async.with_task_group(async fn(group) {
+        let outfile = @process.redirect_to_file(logpath)
+        let (reader, writer) = @process.read_from_process()
+        let p = @process.spawn(
+          group,
+          ctx.moon,
+          c.cmd,
+          extra_env=ctx.extra,
+          inherit_env=false,
+          stdout=outfile,
+          stderr=writer,
+        )
+        let first = consume(reader, n, true)
+        (norm_exit(p.wait()), "首行 \{first}；stdout 落 \{logpath}")
+      })
+    }
+  }
+}
+
+///|
+/// 修复验收的判据：**只要不再 panic**。上游有两种修法，结果不同：
+///   - 恢复 SIGPIPE 默认处置 → 141（128+13，按 Unix 惯例被信号杀掉）
+///   - 显式处理 BrokenPipe / 换成 fallible writer → 0
+/// 只把 134 / 101 当失败。
+fn fixed_ok(code : Int) -> Bool {
+  code != 134 && code != 101
 }
 
 ///|
 async fn run_lane(kind : String, ctx : Ctx) -> Int {
   let mut fails = 0
   match kind {
-    "bug" => println("命中问题 lane —— 期望 exit 134（128 + 6 SIGABRT）")
+    "bug" => println("命中问题 lane —— 期望按各自的退出码 abort / panic")
     "workaround" => println("绕过 lane —— 期望 exit 0（读端不提前退出）")
-    "fixed" => println("修复验收 lane —— 期望不再 abort（上游修好后转 PASS）")
+    "fixed" => println("修复验收 lane —— 期望不再 abort（0 或 141 都算修好）")
     _ => ()
   }
   let cores_before = if kind == "bug" { count_moon_cores() } else { -1 }
   for c in all_cases() {
-    let selected = match (kind, c.mode) {
-      ("bug", ReadThenClose(_)) => true
-      ("workaround", ReadThenClose(_)) => false
-      ("workaround", _) => true
-      ("fixed", ReadThenClose(1)) => true
-      (_, _) => false
+    let selected = match kind {
+      "bug" => c.expect != 0
+      "workaround" => c.expect == 0
+      "fixed" => c.expect != 0
+      _ => false
     }
-    if !selected { continue }
+    if !selected {
+      continue
+    }
     let (code, evidence) = run_case(c, ctx)
-    let want = if kind == "fixed" { 0 } else { c.expect }
-    let ok = code == want
-    let note = if ok { "PASS" } else if kind == "fixed" { "FAIL (仍 abort)" } else { "FAIL (期望 \{want})" }
-    println("  \{pad(c.name, 11)} exit=\{pad(code.to_string(), 4)} \{pad(note, 17)} \{c.desc}")
-    if !ok { fails = fails + 1 }
-    if evidence != "" { println("         \{evidence}") }
+    let ok = if kind == "fixed" { fixed_ok(code) } else { code == c.expect }
+    let want_text = if kind == "fixed" {
+      "≠134/101"
+    } else {
+      c.expect.to_string()
+    }
+    let note = if ok {
+      "PASS"
+    } else if kind == "fixed" {
+      if code == 134 {
+        "FAIL (仍 abort)"
+      } else if code == 101 {
+        "FAIL (仍 panic)"
+      } else {
+        "FAIL (期望不再 abort)"
+      }
+    } else {
+      "FAIL (期望 " + want_text + ")"
+    }
+    println(
+      "  \{pad(c.name, 12)} exit=\{pad(code.to_string(), 4)} \{pad(note, 16)} \{c.desc}",
+    )
+    if !ok {
+      fails = fails + 1
+    }
+    if evidence != "" {
+      println("         \{evidence}")
+    }
   }
-  if core_before_ok(cores_before) {
+  if cores_before >= 0 {
     let after = count_moon_cores()
     println("  systemd core 计数: \{cores_before} -> \{after}")
   }
@@ -212,13 +352,10 @@ async fn run_lane(kind : String, ctx : Ctx) -> Int {
 }
 
 ///|
-fn core_before_ok(n : Int) -> Bool { n >= 0 }
-
-///|
 fn list_cases() -> Unit {
-  println("\{pad("CASE", 11)} \{pad("EXPECT", 7)} 说明")
+  println("\{pad("CASE", 12)} \{pad("EXPECT", 7)} 说明")
   for c in all_cases() {
-    println("\{pad(c.name, 11)} \{pad(c.expect.to_string(), 7)} \{c.desc}")
+    println("\{pad(c.name, 12)} \{pad(c.expect.to_string(), 7)} \{c.desc}")
   }
 }
 
@@ -227,9 +364,12 @@ async fn diagnose(ctx : Ctx) -> Unit {
   println("moon      : \{ctx.moon}")
   let (_, out, _) = @process.collect_output(ctx.moon, ["version"])
   println("            \{try! out.text()}")
-  println("说明      : 当输出量超过管道缓冲、且读端先关闭时触发 EPIPE；")
-  println("            moon 二进制以 panic=abort 构建，于是 abort() → SIGABRT。")
-  println("复现不依赖并发或时序：只要输出量超过管道缓冲、且读端先关闭，就必现。")
+  println("说明      : 断管时 write 返回 EPIPE。Rust std 启动时把 SIGPIPE 设成 SIG_IGN，")
+  println("            所以进程不会当场被信号杀掉，而是 println!/eprintln! 直接 panic。")
+  println("            两路输出都断时，panic hook 里那次 eprintln! 也失败，")
+  println("            二次 panic 才 abort() → SIGABRT → exit 134 + core dump。")
+  println("            只断 stdout、stderr 可写时是 exit 101 且不留 core。")
+  println("复现不依赖并发或时序：只要读端先关闭且 moon 还有待写输出，就必现。")
 }
 
 ///|
@@ -240,7 +380,10 @@ async fn main {
   let tmpdir = @fs.tmpdir(prefix="bp-")
   let ctx = {
     moon: moon_exe(),
-    extra: { "PATH": env_or("PATH", "/usr/bin:/bin"), "HOME": env_or("HOME", "/root") },
+    extra: {
+      "PATH": env_or("PATH", "/usr/bin:/bin"),
+      "HOME": env_or("HOME", "/root"),
+    },
     tmpdir,
   }
 
@@ -259,7 +402,11 @@ async fn main {
     "verify" => {
       let a = run_lane("bug", ctx)
       let b = run_lane("workaround", ctx)
-      if a + b == 0 { println("== 两条 lane 全部通过 ==") } else { println("== 有失败：\{a + b} 条 ==") }
+      if a + b == 0 {
+        println("== 两条 lane 全部通过 ==")
+      } else {
+        println("== 有失败：\{a + b} 条 ==")
+      }
       a + b
     }
     _ => {

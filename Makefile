@@ -17,9 +17,9 @@ help:
 	  'moon stderr 断管 → SIGABRT（.mbtx 驱动，原生管道）' \
 	  '' \
 	  '  make verify      命中问题 lane + 绕过 lane，本地应全绿' \
-	  '  make bug         命中问题 lane：关读端 → exit 134，并报 core 增量' \
+	  '  make bug         命中问题 lane：关读端 → 134 或 101，并报 core 增量' \
 	  '  make workaround  绕过 lane：读干 / 落盘 → exit 0' \
-	  '  make fixed       修复验收 lane：关读端也不再 abort（上游修好后转 PASS）' \
+	  '  make fixed       修复验收 lane：不再 panic 即算修好（0 或 141）' \
 	  '  make cases       列出用例' \
 	  '  make diagnose    打印环境证据' \
 	  '  make deps        同步 registry 索引（首次运行需要）' \
